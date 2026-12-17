@@ -1,0 +1,19 @@
+**/node_modules
+npm-debug.log
+**/.next
+.vscode
+.git
+.env*
+
+**/*.db
+**/*.db-journal
+**/*.db-wal
+**/*.db-shm
+data/
+
+# Not needed inside the image
+evals
+coverage
+__tests__
+e2e
+.venv

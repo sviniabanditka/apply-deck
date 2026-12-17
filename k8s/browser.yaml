@@ -1,0 +1,58 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: browser
+  namespace: jobsearch
+  labels:
+    app: browser
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: browser
+  template:
+    metadata:
+      labels:
+        app: browser
+    spec:
+      containers:
+        - name: browser
+          image: registry.example.com/job-search-browser:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3099
+          env:
+            - name: PORT
+              value: "3099"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 3099
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 3099
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              memory: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: browser
+  namespace: jobsearch
+spec:
+  selector:
+    app: browser
+  ports:
+    - port: 3099
+      targetPort: 3099

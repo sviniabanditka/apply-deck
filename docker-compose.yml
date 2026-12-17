@@ -1,0 +1,129 @@
+# Full self-hosted stack: the app, an OpenCode server (your subscription as
+# the agent runtime), and a local whisper STT server for the copilot.
+#   cp .env.example .env   # set secrets
+#   docker compose up -d --build
+# App: http://localhost:${APP_PORT:-3737} · OpenCode: http://localhost:${OPENCODE_PORT:-4096}
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: applydeck-app
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-3737}:3737"
+    environment:
+      - NODE_ENV=production
+      - DATABASE_URL=file:/data/dev.db
+      - AUTH_SECRET=${AUTH_SECRET:-}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-}
+      - NEXTAUTH_URL=${NEXTAUTH_URL:-http://localhost:3737}
+      - AUTH_TRUST_HOST=${AUTH_TRUST_HOST:-true}
+      - MCP_ENABLED=${MCP_ENABLED:-true}
+      - TZ=${TZ:-UTC}
+      # Inside compose these default to the bundled services; the app passes
+      # them to the OpenCode runtime and the copilot STT settings.
+      - OPENCODE_BASE_URL=http://opencode:4096
+      - OPENCODE_PASSWORD=${OPENCODE_PASSWORD:-change-me-opencode-password}
+      - OPENCODE_DIRECTORY=/workspace
+      - BROWSER_FETCH_URL=${BROWSER_FETCH_URL:-http://browser:3099}
+      - WHISPER_SERVER_URL=http://whisper:8080
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+    volumes:
+      - app-data:/data
+      - opencode-workspace:/workspace
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      opencode:
+        condition: service_started
+      whisper:
+        condition: service_started
+      browser:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:3737/signin"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  opencode:
+    # Official image (see https://opencode.ai/v2/docs/cli/web#docker).
+    # Override OPENCODE_VERSION to pin another release.
+    image: ghcr.io/anomalyco/opencode:${OPENCODE_VERSION:-2.2.5}
+    container_name: applydeck-opencode
+    restart: unless-stopped
+    command: ["serve", "--hostname", "0.0.0.0", "--port", "4096"]
+    ports:
+      - "${OPENCODE_PORT:-4096}:4096"
+    environment:
+      - OPENCODE_PASSWORD=${OPENCODE_PASSWORD:-change-me-opencode-password}
+      # OpenCode Console / Go subscription key (same account as the console)
+      - OPENCODE_API_KEY=${OPENCODE_API_KEY:-}
+    volumes:
+      - opencode-data:/root/.local/share/opencode
+      - opencode-config:/root/.config/opencode
+      - opencode-workspace:/workspace
+    working_dir: /workspace
+
+  whisper:
+    build:
+      context: ./services/whisper-server
+      dockerfile: Dockerfile
+    container_name: applydeck-whisper
+    restart: unless-stopped
+    ports:
+      - "${WHISPER_PORT:-8080}:8080"
+    environment:
+      # "medium" understands Ukrainian and English well; it downloads into the
+      # cache volume on first start (~1.5 GB). Use "small"/"base" to save space.
+      - WHISPER_MODEL=${WHISPER_MODEL:-medium}
+      - WHISPER_DEVICE=${WHISPER_DEVICE:-cpu}
+      - WHISPER_COMPUTE=${WHISPER_COMPUTE:-int8}
+      - HF_HOME=/cache/huggingface
+    volumes:
+      - whisper-cache:/cache
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+  browser:
+    build:
+      context: ./services/browser-fetch
+      dockerfile: Dockerfile
+    container_name: applydeck-browser
+    restart: unless-stopped
+    ports:
+      - "${BROWSER_PORT:-3099}:3099"
+    environment:
+      - PORT=3099
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3099/health', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+volumes:
+  app-data:
+  opencode-data:
+  opencode-config:
+  opencode-workspace:
+  whisper-cache:

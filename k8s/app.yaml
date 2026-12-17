@@ -1,0 +1,104 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+  namespace: jobsearch
+  labels:
+    app: app
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: app
+  template:
+    metadata:
+      labels:
+        app: app
+    spec:
+      containers:
+        - name: app
+          image: registry.example.com/job-search-app:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3737
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: PORT
+              value: "3737"
+            - name: HOSTNAME
+              value: "0.0.0.0"
+            - name: DATABASE_URL
+              value: file:/data/dev.db
+            - name: NEXTAUTH_URL
+              value: https://applydeck.example.com
+            - name: AUTH_TRUST_HOST
+              value: "true"
+            - name: MCP_ENABLED
+              value: "true"
+            - name: TZ
+              value: Europe/Kyiv
+            - name: OPENCODE_BASE_URL
+              value: http://opencode:4096
+            - name: OPENCODE_DIRECTORY
+              value: /workspace
+            - name: WHISPER_SERVER_URL
+              value: http://whisper:8080
+            - name: BROWSER_FETCH_URL
+              value: http://browser:3099
+            - name: AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: jobsearch-secrets
+                  key: AUTH_SECRET
+            - name: ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: jobsearch-secrets
+                  key: ENCRYPTION_KEY
+            - name: OPENCODE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: jobsearch-secrets
+                  key: OPENCODE_PASSWORD
+          readinessProbe:
+            httpGet:
+              path: /signin
+              port: 3737
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /signin
+              port: 3737
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1200Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: app-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: app
+  namespace: jobsearch
+spec:
+  selector:
+    app: app
+  ports:
+    - port: 3737
+      targetPort: 3737

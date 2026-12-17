@@ -1,0 +1,216 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+# Required repository secrets:
+#   REGISTRY_HOST, REGISTRY_USERNAME, REGISTRY_PASSWORD,
+#   SSH_HOST, SSH_PRIVATE_KEY, SSH_KNOWN_HOSTS, INGRESS_HOST
+env:
+  REGISTRY: ${{ secrets.REGISTRY_HOST }}
+  APP_IMAGE: ${{ secrets.REGISTRY_HOST }}/job-search-app
+  WHISPER_IMAGE: ${{ secrets.REGISTRY_HOST }}/job-search-whisper
+  BROWSER_IMAGE: ${{ secrets.REGISTRY_HOST }}/job-search-browser
+  SSH_HOST: ${{ secrets.SSH_HOST }}
+  INGRESS_HOST: ${{ secrets.INGRESS_HOST }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npx tsc --noEmit
+      - run: npm run lint
+      - run: npm test
+
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      whisper: ${{ steps.diff.outputs.whisper }}
+      browser: ${{ steps.diff.outputs.browser }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        run: |
+          set -eu
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            CHANGED=""
+          elif [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
+            CHANGED=$(git diff --name-only HEAD^ HEAD 2>/dev/null || true)
+          else
+            CHANGED=$(git diff --name-only "${{ github.event.before }}" "${{ github.sha }}")
+          fi
+          if printf '%s\n' "$CHANGED" | grep -q '^services/whisper-server/'; then echo "whisper=true" >> "$GITHUB_OUTPUT"; else echo "whisper=false" >> "$GITHUB_OUTPUT"; fi
+          if printf '%s\n' "$CHANGED" | grep -q '^services/browser-fetch/'; then echo "browser=true" >> "$GITHUB_OUTPUT"; else echo "browser=false" >> "$GITHUB_OUTPUT"; fi
+
+  deploy-app:
+    needs: [check, changes]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+      - name: Build and push app image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.APP_IMAGE }}:${{ github.sha }}
+            ${{ env.APP_IMAGE }}:latest
+          cache-from: type=gha,scope=app
+          cache-to: type=gha,mode=max,scope=app
+      - name: Setup SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+      - name: Prepare manifests
+        run: |
+          mkdir -p deploy-manifests
+          cp k8s/namespace.yaml k8s/pvcs.yaml k8s/opencode.yaml k8s/app.yaml k8s/ingress.yaml deploy-manifests/
+          sed -i "s|registry\.example\.com|${REGISTRY}|g; s|applydeck\.example\.com|${INGRESS_HOST}|g" deploy-manifests/*.yaml
+          sed -i -E "s|(job-search-app:)[A-Za-z0-9._-]+|\1${GITHUB_SHA}|" deploy-manifests/app.yaml
+      - name: Deploy to k3s
+        run: |
+          set -euo pipefail
+          REMOTE_DIR="/tmp/job-search-k8s-${{ github.run_id }}"
+          ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes "root@${SSH_HOST}" "mkdir -p ${REMOTE_DIR}"
+          scp -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes deploy-manifests/*.yaml "root@${SSH_HOST}:${REMOTE_DIR}/"
+          ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes "root@${SSH_HOST}" "
+            set -e
+            export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+            kubectl apply -f ${REMOTE_DIR}/
+            kubectl -n jobsearch rollout status deployment/app --timeout=240s
+            rm -rf ${REMOTE_DIR}
+          "
+
+  deploy-whisper:
+    needs: [check, changes, deploy-app]
+    if: needs.changes.outputs.whisper == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+      - name: Build and push whisper image
+        uses: docker/build-push-action@v6
+        with:
+          context: services/whisper-server
+          push: true
+          tags: |
+            ${{ env.WHISPER_IMAGE }}:${{ github.sha }}
+            ${{ env.WHISPER_IMAGE }}:latest
+          cache-from: type=gha,scope=whisper
+          cache-to: type=gha,mode=max,scope=whisper
+      - name: Setup SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+      - name: Deploy whisper to k3s
+        run: |
+          set -euo pipefail
+          mkdir -p deploy-manifests
+          cp k8s/whisper.yaml deploy-manifests/
+          sed -i "s|registry\.example\.com|${REGISTRY}|g" deploy-manifests/whisper.yaml
+          sed -i -E "s|(job-search-whisper:)[A-Za-z0-9._-]+|\1${GITHUB_SHA}|" deploy-manifests/whisper.yaml
+          REMOTE_DIR="/tmp/job-search-whisper-${{ github.run_id }}"
+          ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes "root@${SSH_HOST}" "mkdir -p ${REMOTE_DIR}"
+          scp -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes deploy-manifests/whisper.yaml "root@${SSH_HOST}:${REMOTE_DIR}/"
+          ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes "root@${SSH_HOST}" "
+            set -e
+            export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+            kubectl apply -f ${REMOTE_DIR}/whisper.yaml
+            kubectl -n jobsearch rollout status deployment/whisper --timeout=240s
+            rm -rf ${REMOTE_DIR}
+          "
+
+  deploy-browser:
+    needs: [check, changes, deploy-app]
+    if: needs.changes.outputs.browser == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+      - name: Build and push browser image
+        uses: docker/build-push-action@v6
+        with:
+          context: services/browser-fetch
+          push: true
+          tags: |
+            ${{ env.BROWSER_IMAGE }}:${{ github.sha }}
+            ${{ env.BROWSER_IMAGE }}:latest
+          cache-from: type=gha,scope=browser
+          cache-to: type=gha,mode=max,scope=browser
+      - name: Setup SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+      - name: Deploy browser to k3s
+        run: |
+          set -euo pipefail
+          mkdir -p deploy-manifests
+          cp k8s/browser.yaml deploy-manifests/
+          sed -i "s|registry\.example\.com|${REGISTRY}|g" deploy-manifests/browser.yaml
+          sed -i -E "s|(job-search-browser:)[A-Za-z0-9._-]+|\1${GITHUB_SHA}|" deploy-manifests/browser.yaml
+          REMOTE_DIR="/tmp/job-search-browser-${{ github.run_id }}"
+          ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes "root@${SSH_HOST}" "mkdir -p ${REMOTE_DIR}"
+          scp -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes deploy-manifests/browser.yaml "root@${SSH_HOST}:${REMOTE_DIR}/"
+          ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes "root@${SSH_HOST}" "
+            set -e
+            export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+            kubectl apply -f ${REMOTE_DIR}/browser.yaml
+            kubectl -n jobsearch rollout status deployment/browser --timeout=300s
+            rm -rf ${REMOTE_DIR}
+          "

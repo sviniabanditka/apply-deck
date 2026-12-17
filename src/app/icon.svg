@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="ApplyDeck">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4f46e5"/>
+      <stop offset="1" stop-color="#0ea5e9"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#bg)"/>
+  <rect x="15" y="19" width="30" height="34" rx="6" fill="#ffffff" opacity="0.35" transform="rotate(-10 15 19)"/>
+  <rect x="21" y="14" width="30" height="36" rx="6" fill="#ffffff"/>
+  <path d="M36 22 45 44h-4.6l-1.9-5h-7l-1.9 5H25l9-22Zm-1.1 8L33 36h4Z" fill="#4f46e5"/>
+</svg>

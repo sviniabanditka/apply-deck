@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: whisper
+  namespace: jobsearch
+  labels:
+    app: whisper
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: whisper
+  template:
+    metadata:
+      labels:
+        app: whisper
+    spec:
+      containers:
+        - name: whisper
+          image: registry.example.com/job-search-whisper:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          env:
+            - name: WHISPER_MODEL
+              value: medium
+            - name: WHISPER_DEVICE
+              value: cpu
+            - name: WHISPER_COMPUTE
+              value: int8
+            - name: HF_HOME
+              value: /cache/huggingface
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 15
+            failureThreshold: 40
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              memory: 3Gi
+          volumeMounts:
+            - name: cache
+              mountPath: /cache
+      volumes:
+        - name: cache
+          persistentVolumeClaim:
+            claimName: whisper-cache
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: whisper
+  namespace: jobsearch
+spec:
+  selector:
+    app: whisper
+  ports:
+    - port: 8080
+      targetPort: 8080
